@@ -80,6 +80,57 @@ class RequestMgr(Object):
         pass
 
 
+class ReqIdTracker:
+    """Factors out the common request ID tracking logic shared between
+    TestClient and TestWrapper."""
+
+    @staticmethod
+    def setup_tracking(instance, base_class, target_class,
+                       call_count_attr, req_id_idx_attr, req_count_attr,
+                       skip_method_fn=None, skip_reqid_fn=None, sign_fn=None):
+        """Set up method call counting and request ID tracking by introspecting
+        a base class and wrapping its methods.
+
+        Args:
+            instance: The instance being initialized
+            base_class: The API class to introspect (e.g. EClient, EWrapper)
+            target_class: The class to set wrapped methods on
+            call_count_attr: Attribute name for the method call count dict
+            req_id_idx_attr: Attribute name for the reqId parameter index dict
+            req_count_attr: Attribute name for the per-reqId count dict
+            skip_method_fn: Optional predicate to skip wrapping a method entirely
+            skip_reqid_fn: Optional predicate to skip reqId detection for a method
+            sign_fn: Optional function(methName, reqId) -> adjusted reqId
+        """
+        meth2callCount = getattr(instance, call_count_attr)
+        meth2reqIdIdx = getattr(instance, req_id_idx_attr)
+        reqId2count = getattr(instance, req_count_attr)
+
+        def make_counter(methName, fn):
+            def counter(*args, **kwargs):
+                meth2callCount[methName] += 1
+                idx = meth2reqIdIdx[methName]
+                if idx >= 0:
+                    req_id = sign_fn(methName, args[idx]) if sign_fn else args[idx]
+                    reqId2count[req_id] += 1
+                return fn(*args, **kwargs)
+            return counter
+
+        methods = inspect.getmembers(base_class, inspect.isfunction)
+        for (methName, meth) in methods:
+            if skip_method_fn and skip_method_fn(methName):
+                continue
+            meth2callCount[methName] = 0
+            sig = inspect.signature(meth)
+            for (idx, pnameNparam) in enumerate(sig.parameters.items()):
+                (paramName, param) = pnameNparam # @UnusedVariable
+                if paramName == "reqId":
+                    if not (skip_reqid_fn and skip_reqid_fn(methName)):
+                        meth2reqIdIdx[methName] = idx
+
+            setattr(target_class, methName, make_counter(methName, meth))
+
+
 # ! [socket_declare]
 class TestClient(EClient):
     def __init__(self, wrapper):
@@ -90,36 +141,13 @@ class TestClient(EClient):
         self.clntMeth2callCount = collections.defaultdict(int)
         self.clntMeth2reqIdIdx = collections.defaultdict(lambda: -1)
         self.reqId2nReq = collections.defaultdict(int)
-        self.setupDetectReqId()
-
-    def countReqId(self, methName, fn):
-        def countReqId_(*args, **kwargs):
-            self.clntMeth2callCount[methName] += 1
-            idx = self.clntMeth2reqIdIdx[methName]
-            if idx >= 0:
-                sign = -1 if 'cancel' in methName else 1
-                self.reqId2nReq[sign * args[idx]] += 1
-            return fn(*args, **kwargs)
-
-        return countReqId_
-
-    def setupDetectReqId(self):
-
-        methods = inspect.getmembers(EClient, inspect.isfunction)
-        for (methName, meth) in methods:
-            if methName != "send_msg":
-                # don't screw up the nice automated logging in the send_msg()
-                self.clntMeth2callCount[methName] = 0
-                # logging.debug("meth %s", name)
-                sig = inspect.signature(meth)
-                for (idx, pnameNparam) in enumerate(sig.parameters.items()):
-                    (paramName, param) = pnameNparam # @UnusedVariable
-                    if paramName == "reqId":
-                        self.clntMeth2reqIdIdx[methName] = idx
-
-                setattr(TestClient, methName, self.countReqId(methName, meth))
-
-                # print("TestClient.clntMeth2reqIdIdx", self.clntMeth2reqIdIdx)
+        ReqIdTracker.setup_tracking(
+            self, EClient, TestClient,
+            'clntMeth2callCount', 'clntMeth2reqIdIdx', 'reqId2nReq',
+            # don't screw up the nice automated logging in the send_msg()
+            skip_method_fn=lambda m: m == "send_msg",
+            sign_fn=lambda m, rid: (-1 if 'cancel' in m else 1) * rid
+        )
 
 
 # ! [ewrapperimpl]
@@ -131,36 +159,12 @@ class TestWrapper(wrapper.EWrapper):
         self.wrapMeth2callCount = collections.defaultdict(int)
         self.wrapMeth2reqIdIdx = collections.defaultdict(lambda: -1)
         self.reqId2nAns = collections.defaultdict(int)
-        self.setupDetectWrapperReqId()
-
-    # TODO: see how to factor this out !!
-
-    def countWrapReqId(self, methName, fn):
-        def countWrapReqId_(*args, **kwargs):
-            self.wrapMeth2callCount[methName] += 1
-            idx = self.wrapMeth2reqIdIdx[methName]
-            if idx >= 0:
-                self.reqId2nAns[args[idx]] += 1
-            return fn(*args, **kwargs)
-
-        return countWrapReqId_
-
-    def setupDetectWrapperReqId(self):
-
-        methods = inspect.getmembers(wrapper.EWrapper, inspect.isfunction)
-        for (methName, meth) in methods:
-            self.wrapMeth2callCount[methName] = 0
-            # logging.debug("meth %s", name)
-            sig = inspect.signature(meth)
-            for (idx, pnameNparam) in enumerate(sig.parameters.items()):
-                (paramName, param) = pnameNparam # @UnusedVariable
-                # we want to count the errors as 'error' not 'answer'
-                if 'error' not in methName and paramName == "reqId":
-                    self.wrapMeth2reqIdIdx[methName] = idx
-
-            setattr(TestWrapper, methName, self.countWrapReqId(methName, meth))
-
-            # print("TestClient.wrapMeth2reqIdIdx", self.wrapMeth2reqIdIdx)
+        ReqIdTracker.setup_tracking(
+            self, wrapper.EWrapper, TestWrapper,
+            'wrapMeth2callCount', 'wrapMeth2reqIdIdx', 'reqId2nAns',
+            # we want to count the errors as 'error' not 'answer'
+            skip_reqid_fn=lambda m: 'error' in m
+        )
 
 
 # this is here for documentation generation
